@@ -1,0 +1,18 @@
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache files
+__pycache__/
+*.pyc
+
+# VS Code editor settings
+.vscode/
+
+# NirSoft audio utility (folder and executables)
+nirsoft/
+NirSoft/
+nircmd.exe
+nircmdc.exe
+SoundVolumeView.exe
