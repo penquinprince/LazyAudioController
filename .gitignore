@@ -1,7 +1,5 @@
 # Python virtual environments
 .venv/
-venv/
-env/
 
 # Python cache files
 __pycache__/
@@ -12,7 +10,3 @@ __pycache__/
 
 # NirSoft audio utility (folder and executables)
 nirsoft/
-NirSoft/
-nircmd.exe
-nircmdc.exe
-SoundVolumeView.exe
