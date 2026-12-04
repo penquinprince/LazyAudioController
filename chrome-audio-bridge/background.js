@@ -1,0 +1,131 @@
+const WS_URL = "ws://127.0.0.1:8765";
+const trackedTabs = new Map(); // tabId -> { id, name, audible }
+const tabGain = new Map();     // tabId -> volume 0..1 set from the PC (kept across playlist changes)
+let socket = null;
+let keepAliveInterval = null;
+
+function getAppName(tab) {
+  try {
+    const host = new URL(tab.url).hostname.replace(/^www\./, "");
+    if (host.includes("youtube.com")) {
+      // The PC shows this name on the ESP; the ESP cuts it to the screen width
+      const title = (tab.title || "").replace(/ - YouTube$/, "").slice(0, 40);
+      return title ? `YTB - ${title}` : "YouTube";
+    }
+    if (host.includes("discord.com")) return "Discord";
+    if (host.includes("teams.microsoft.com")) return "Teams";
+    if (host.includes("twitch.tv")) return "Twitch";
+    if (host.includes("spotify.com")) return "Spotify Web";
+    const main = host.split(".")[0];
+    return main.charAt(0).toUpperCase() + main.slice(1);
+  } catch {
+    return "Chrome Tab";
+  }
+}
+
+function upsertTab(tab) {
+  const entry = trackedTabs.get(tab.id) || { id: tab.id };
+  entry.name = getAppName(tab);
+  entry.audible = tab.audible === true;
+  trackedTabs.set(tab.id, entry);
+}
+
+// Sends every tab that has played sound since the extension started (audible or not).
+// The PC decides how long a silent tab stays on the ESP.
+function sendTabs() {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  const data = Array.from(trackedTabs.values()).map(({ id, name, audible }) => ({ id, name, audible }));
+  socket.send(JSON.stringify({ type: "tabs", data }));
+}
+
+// Called once on WebSocket connect to pick up anything already playing
+async function syncAudibleTabs() {
+  const tabs = await chrome.tabs.query({ audible: true });
+  for (const tab of tabs) upsertTab(tab);
+  sendTabs();
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const relevant = changeInfo.audible !== undefined || changeInfo.title || changeInfo.url;
+  if (!relevant) return;
+  // Only tabs that have played sound are tracked
+  if (!trackedTabs.has(tabId) && changeInfo.audible !== true) return;
+
+  upsertTab(tab);
+  sendTabs();
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (trackedTabs.delete(tabId)) {
+    tabGain.delete(tabId);
+    sendTabs();
+  }
+});
+
+// Runs inside the page. Applies the gain to every audio/video element, and to elements
+// that start later (the next playlist item), so the volume the user set is kept.
+function applyGain(gain) {
+  window.__audioBridgeGain = gain;
+
+  // Sets the element back to the gain when it differs (a page may reset it on a new video)
+  const enforce = (el) => {
+    if (el instanceof HTMLMediaElement && Math.abs(el.volume - window.__audioBridgeGain) > 0.001) {
+      el.volume = window.__audioBridgeGain;
+    }
+  };
+
+  document.querySelectorAll("audio, video").forEach(enforce);
+
+  if (!window.__audioBridgeHooked) {
+    window.__audioBridgeHooked = true;
+    // Media events don't bubble, so listen in the capture phase on the document
+    ["loadstart", "loadedmetadata", "canplay", "play", "playing", "volumechange"].forEach((type) => {
+      document.addEventListener(type, (e) => enforce(e.target), true);
+    });
+  }
+}
+
+function changeTabVolume(tabId, delta) {
+  const gain = Math.max(0, Math.min(1, (tabGain.get(tabId) ?? 1) + Number(delta)));
+  tabGain.set(tabId, gain);
+
+  chrome.scripting
+    .executeScript({
+      target: { tabId, allFrames: true },
+      func: applyGain,
+      args: [gain],
+    })
+    .catch(() => {});
+}
+
+function connect() {
+  socket = new WebSocket(WS_URL);
+
+  socket.onopen = () => {
+    syncAudibleTabs();
+    // Ping every 20s to keep the Manifest V3 service worker awake while connected
+    keepAliveInterval = setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "ping" }));
+      }
+    }, 20000);
+  };
+
+  socket.onmessage = (event) => {
+    try {
+      const msg = JSON.parse(event.data);
+      if (msg.action === "change_volume" && msg.tabId != null) {
+        changeTabVolume(msg.tabId, msg.delta);
+      }
+    } catch {}
+  };
+
+  socket.onclose = () => {
+    clearInterval(keepAliveInterval);
+    setTimeout(connect, 3000); // Auto-reconnect if Python restarts
+  };
+
+  socket.onerror = () => socket.close();
+}
+
+connect();

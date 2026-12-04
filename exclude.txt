@@ -1,0 +1,3 @@
+# Apps that are never sent to the ESP (names without extension, not case-sensitive)
+System Sounds
+steam

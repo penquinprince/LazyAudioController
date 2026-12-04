@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Audio Tab Bridge",
+  "version": "2.0",
+  "permissions": ["tabs", "scripting"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  }
+}
