@@ -27,8 +27,8 @@ HELLO_CMD = '{"cmd":"hello"}'
 PING_CMD = '{"cmd":"ping"}'
 HANDSHAKE_TIMEOUT_S = 4.0   # per port; the ESP needs ~2 s to boot after the port is opened (DTR reset)
 HANDSHAKE_RETRY_S = 0.5     # how often "hello" is re-sent while waiting for the answer
-PAIR_RETRY_S = 2.0          # pause between full port scans while no ESP is found
-HEARTBEAT_S = 2.0           # ping interval once paired
+PAIR_RETRY_S = 10.0          # pause between full port scans while no ESP is found
+HEARTBEAT_S = 5.0           # ping interval once paired
 HEARTBEAT_TIMEOUT_S = 6.0   # no traffic from the ESP for this long = connection lost
 # Substrings of port description/manufacturer that usually indicate an ESP32 USB-serial chip
 ESP_USB_HINTS = ("cp210", "silicon labs", "ch340", "ch910", "usb-serial", "usb serial", "esp32", "ftdi")
