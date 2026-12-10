@@ -711,26 +711,3 @@ class AudioHandler:
 if __name__ == "__main__":
     audioSession = AudioHandler()
     audioSession.run()
-
-'''
-Test inputs:
-{"cmd": "set_app_volume", "app": "Spotify.exe", "delta": -0.1}
-
-{"cmd": "set_app_volume", "app": "YouTube: Lofi Girl", "delta": 0.1}
-
-{"cmd": "set_device_volume", "device": "Headphones (3- Astro MixAmp Pro Game)", "delta": -0.05}
-
-{"cmd": "set_default_device", "device": "PHL 222V8 (NVIDIA High Definition Audio)"}
-
-{"cmd": "set_app_volume", "app": "Chrome: {'id': 285696120, 'name': 'YouTube: Against The Current:'}", "delta": -0.1}
-
-{"cmd": "set_app_volume", "app": "Chrome.exe", "delta": -0.1}
-
-{"cmd": "set_default_device", "device": "Headphones (3- Astro MixAmp Pro Game)"}
-
-{"cmd": "set_default_device", "device": "Headset Earphone (2- Astro MixAmp Pro Voice)"}
-
-{"cmd": "set_app_device", "device": "Headset Earphone (2- Astro MixAmp Pro Voice)", "app":"Spotify.exe"}
-
-{"cmd": "set_app_device", "device": "Headphones (3- Astro MixAmp Pro Game)", "app":"Spotify.exe"}
-'''
