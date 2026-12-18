@@ -137,6 +137,7 @@ class ChromeBridge:
         self._audible = set()  # tab ids (str) that were audible at the last update
         self._sites = set()    # websites with at least one open tab at the last update
         self._clients = set()
+        self._registered = set()     # connections that sent a "hello" (a plugin that registered properly)
         self._loop = None
         self.on_tab_started = None   # called with the tab id (int) when a tab starts playing sound
         self.on_site_closed = None   # called with the website name when its last tab closes
@@ -162,12 +163,17 @@ class ChromeBridge:
                     msg = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(msg, dict) and msg.get("type") == "tabs":
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("type") == "hello":
+                    self._registered.add(ws)
+                elif msg.get("type") == "tabs" and ws in self._registered:
                     self._update(msg.get("data", []))
         except Exception:
             pass
         finally:
             self._clients.discard(ws)
+            self._registered.discard(ws)
 
     def _update(self, data):
         # The extension reports every tab until it is closed, so this list is the full set
@@ -195,8 +201,9 @@ class ChromeBridge:
             for site in closed_sites:
                 self.on_site_closed(site)
 
+    # True while a plugin has registered (sent "hello") and its connection is open
     def is_connected(self):
-        return len(self._clients) > 0
+        return len(self._registered) > 0
 
     def live_tabs(self):
         # {tab id (int): {"name", "audible", "site"}} for every open tab that has played sound
@@ -351,9 +358,20 @@ class AudioHandler:
             except Exception:
                 continue
 
+    # True if the Chrome plugin is installed or connected. While it is, Chrome's own session is never
+    # sent to the ESP and its remembered volume is never applied.
+    def chrome_plugin_present(self):
+        return self.chrome_bridge.is_connected() or self._plugin_installed
+
     # Moves the remembered level by delta, applies it and saves it. Chrome tabs use their website's level.
     def change_app_volume(self, app_name, delta, device_name=None):
         delta = float(delta)
+
+        # Checked again right before any change (a knob turn may arrive between scans)
+        if not app_name.startswith("tab-"):
+            self._plugin_installed = chrome_plugin_installed(self._plugin_installed)
+            if app_stem(app_name).lower() == "chrome" and self.chrome_plugin_present():
+                return
 
         if app_name.startswith("tab-"):
             try:
@@ -685,7 +703,7 @@ class AudioHandler:
                 })
 
             # Chrome's own session is not set here when it is shown as tabs or left out
-            if chrome_controlled:
+            if chrome_controlled or self.chrome_plugin_present():
                 self.active_keys.discard("chrome")
             self._apply_to_starting_apps()
 
