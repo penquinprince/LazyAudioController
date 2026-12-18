@@ -2,5 +2,4 @@
 # Names without extension (.exe), not case-sensitive.
 # Encoder 0 is filled last, unless the app is a voice app (discord / chrome) that is active.
 discord
-chrome
 spotify

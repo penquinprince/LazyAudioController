@@ -1,6 +1,5 @@
 const WS_URL = "ws://127.0.0.1:8765";
-const trackedTabs = new Map(); // tabId -> { id, name, audible }
-const tabGain = new Map();     // tabId -> volume 0..1 set from the PC (kept across playlist changes)
+const trackedTabs = new Map(); // tabId -> { id, name, site, audible }
 let socket = null;
 let keepAliveInterval = null;
 
@@ -23,9 +22,20 @@ function getAppName(tab) {
   }
 }
 
+// Main website of a tab, e.g. "music.youtube.com" -> "youtube.com". Empty if unknown.
+function siteOf(tab) {
+  try {
+    const host = new URL(tab.url).hostname.replace(/^www\./, "");
+    return host.split(".").slice(-2).join(".");
+  } catch {
+    return "";
+  }
+}
+
 function upsertTab(tab) {
   const entry = trackedTabs.get(tab.id) || { id: tab.id };
   entry.name = getAppName(tab);
+  entry.site = siteOf(tab);
   entry.audible = tab.audible === true;
   trackedTabs.set(tab.id, entry);
 }
@@ -34,7 +44,7 @@ function upsertTab(tab) {
 // The PC decides how long a silent tab stays on the ESP.
 function sendTabs() {
   if (!socket || socket.readyState !== WebSocket.OPEN) return;
-  const data = Array.from(trackedTabs.values()).map(({ id, name, audible }) => ({ id, name, audible }));
+  const data = Array.from(trackedTabs.values()).map(({ id, name, site, audible }) => ({ id, name, site, audible }));
   socket.send(JSON.stringify({ type: "tabs", data }));
 }
 
@@ -56,18 +66,15 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (trackedTabs.delete(tabId)) {
-    tabGain.delete(tabId);
-    sendTabs();
-  }
+  if (trackedTabs.delete(tabId)) sendTabs();
 });
 
-// Runs inside the page. Applies the gain to every audio/video element, and to elements
-// that start later (the next playlist item), so the volume the user set is kept.
+// Runs inside the page. Applies the level to every audio/video element, and to elements
+// that start later (the next playlist item), so the volume the PC set is kept.
 function applyGain(gain) {
   window.__audioBridgeGain = gain;
 
-  // Sets the element back to the gain when it differs (a page may reset it on a new video)
+  // Sets the element back to the level when it differs (a page may reset it on a new video)
   const enforce = (el) => {
     if (el instanceof HTMLMediaElement && Math.abs(el.volume - window.__audioBridgeGain) > 0.001) {
       el.volume = window.__audioBridgeGain;
@@ -85,10 +92,9 @@ function applyGain(gain) {
   }
 }
 
-function changeTabVolume(tabId, delta) {
-  const gain = Math.max(0, Math.min(1, (tabGain.get(tabId) ?? 1) + Number(delta)));
-  tabGain.set(tabId, gain);
-
+// Sets the tab to an absolute level (0..1) chosen by the PC
+function setTabVolume(tabId, level) {
+  const gain = Math.max(0, Math.min(1, Number(level)));
   chrome.scripting
     .executeScript({
       target: { tabId, allFrames: true },
@@ -114,8 +120,8 @@ function connect() {
   socket.onmessage = (event) => {
     try {
       const msg = JSON.parse(event.data);
-      if (msg.action === "change_volume" && msg.tabId != null) {
-        changeTabVolume(msg.tabId, msg.delta);
+      if (msg.action === "set_volume" && msg.tabId != null) {
+        setTabVolume(msg.tabId, msg.level);
       }
     } catch {}
   };
