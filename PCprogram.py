@@ -1,4 +1,5 @@
 import os
+import glob
 import json
 import time
 import ctypes
@@ -46,10 +47,28 @@ WEB_KEY_PREFIX = "web:"                             # prefix for website keys in
 
 # ---------------- Chrome bridge ----------------
 CHROME_BRIDGE_PORT = 8765             # must match WS_URL in chrome-audio-bridge/background.js (1024-65535)
+EXTENSION_NAME = "Audio Tab Bridge"   # name in chrome-audio-bridge/manifest.json, used to find the plugin in Chrome
+CHROME_USER_DATA = os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\User Data")
 
 
 def clamp_level(level):
     return max(0.0, min(1.0, level))
+
+
+# Returns True if an enabled Chrome profile has the audio bridge extension installed.
+# Reads the Preferences file of every profile. If a file can't be read (Chrome is writing it),
+# the previous answer is returned.
+def chrome_plugin_installed(last_known):
+    for path in glob.glob(os.path.join(CHROME_USER_DATA, "*", "Preferences")):
+        try:
+            with open(path, encoding="utf-8") as f:
+                settings = json.load(f).get("extensions", {}).get("settings", {})
+        except (OSError, ValueError, AttributeError):
+            return last_known
+        for info in settings.values():
+            if info.get("state") == 1 and info.get("manifest", {}).get("name") == EXTENSION_NAME:
+                return True
+    return False
 
 
 def web_key(site):
@@ -176,6 +195,9 @@ class ChromeBridge:
             for site in closed_sites:
                 self.on_site_closed(site)
 
+    def is_connected(self):
+        return len(self._clients) > 0
+
     def live_tabs(self):
         # {tab id (int): {"name", "audible", "site"}} for every open tab that has played sound
         with self._lock:
@@ -261,6 +283,7 @@ class AudioHandler:
         self._priority_mtime = -1.0  # -1 forces the priority list to be sent after pairing
         self._last_voice = None      # None forces the voice list to be sent after pairing
         self._native_seen = set()    # native app keys that had at least one session at the last scan
+        self._plugin_installed = False   # last known answer from chrome_plugin_installed()
         self._stop = threading.Event()   # set to end run() and start the graceful close
         self._close_lock = threading.Lock()
         self._closed = False
@@ -593,6 +616,11 @@ class AudioHandler:
             if info["audible"]:
                 self.active_stems.add(info["name"].lower())
 
+        # Checked once per scan, before the list is built. Chrome is shown as its tabs when the plugin is
+        # connected, as "chrome" when there is no plugin, and not at all while the plugin is installed but
+        # not connected (so it never reaches the ESP as a single full-volume app).
+        self._plugin_installed = chrome_plugin_installed(self._plugin_installed)
+        chrome_controlled = False
         seen_native = set()
 
         try:
@@ -638,19 +666,26 @@ class AudioHandler:
                 except Exception:
                     continue
 
-                # Chrome's single session is replaced by one entry per tab on this device
-                if tabs and any(a["name"] == "chrome" for a in apps):
-                    apps = [a for a in apps if a["name"] != "chrome"]
-                    for tab_id, info in tabs.items():
-                        apps.append({"name": f"tab-{tab_id}", "label": info["name"]})
+                if any(a["name"] == "chrome" for a in apps):
+                    if self.chrome_bridge.is_connected():
+                        # Plugin connected: Chrome's session is replaced by one entry per tab
+                        apps = [a for a in apps if a["name"] != "chrome"]
+                        for tab_id, info in tabs.items():
+                            apps.append({"name": f"tab-{tab_id}", "label": info["name"]})
+                        chrome_controlled = True
+                    elif self._plugin_installed:
+                        # Plugin installed but not connected yet: leave Chrome out
+                        apps = [a for a in apps if a["name"] != "chrome"]
+                        chrome_controlled = True
+                    # else: no plugin at all, so Chrome stays one plain "chrome" app
 
                 payload.append({
                     "device": device_name,
                     "apps": apps
                 })
 
-            # Chrome's own session is controlled per tab once tabs are reported, so it is not set here
-            if tabs:
+            # Chrome's own session is not set here when it is shown as tabs or left out
+            if chrome_controlled:
                 self.active_keys.discard("chrome")
             self._apply_to_starting_apps()
 
