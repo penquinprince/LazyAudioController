@@ -34,3 +34,8 @@ ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
 .DS_Store
+
+# Setting files
+volume_memory.json
+exclude.txt
+priority.txt
