@@ -17,46 +17,83 @@ import websockets
 import serial
 from serial.tools import list_ports
 
-# Path to SoundVolumeView.exe (download from nirsoft.net)
-SVV_PATH = "nirsoft/SoundVolumeView.exe"
+# ---------------- Paths ----------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SVV_PATH = "nirsoft/SoundVolumeView.exe"                           # path to SoundVolumeView.exe (download from nirsoft.net)
+PRIORITY_FILE = os.path.join(BASE_DIR, "priority.txt")             # auto-link order, one app per line (any file path)
+EXCLUDE_FILE = os.path.join(BASE_DIR, "exclude.txt")               # apps never sent to the ESP, one per line (any file path)
+VOLUME_MEMORY_FILE = os.path.join(BASE_DIR, "volume_memory.json")  # last volume per app and website (any file path)
 
-# ---------------------------------------- ESP32 paiering ----------------------------------------
-# Must match PAIR_TOKEN in arduinoCode/arduinoCode.ino
-PAIR_TOKEN = "VOLCTRL"
+# ---------------- ESP32 pairing ----------------
+PAIR_TOKEN = "VOLCTRL"                # must match PAIR_TOKEN in arduinoCode.ino (any text, same on both sides)
 HELLO_CMD = '{"cmd":"hello"}'
 PING_CMD = '{"cmd":"ping"}'
-HANDSHAKE_TIMEOUT_S = 4.0   # per port; the ESP needs ~2 s to boot after the port is opened (DTR reset)
-HANDSHAKE_RETRY_S = 0.5     # how often "hello" is re-sent while waiting for the answer
-PAIR_RETRY_S = 10.0          # pause between full port scans while no ESP is found
-HEARTBEAT_S = 5.0           # ping interval once paired
-HEARTBEAT_TIMEOUT_S = 6.0   # no traffic from the ESP for this long = connection lost
-# Substrings of port description/manufacturer that usually indicate an ESP32 USB-serial chip
+HANDSHAKE_TIMEOUT_S = 4.0             # seconds to wait per port; 3.0-6.0 (the ESP needs ~2 s to boot after DTR reset)
+HANDSHAKE_RETRY_S = 0.5               # seconds between repeated "hello" messages; 0.2-1.0
+PAIR_RETRY_S = 10.0                   # seconds between full port scans while no ESP is found; 5-30
+HEARTBEAT_S = 5.0                     # seconds between pings once paired; keep below HEARTBEAT_TIMEOUT_S
+HEARTBEAT_TIMEOUT_S = 6.0             # seconds of silence before the link counts as lost; keep below PC_TIMEOUT_MS on the ESP (6000 ms)
+# Text in a port's description/manufacturer that usually means an ESP32 USB-serial chip. Add your chip's name if the ESP isn't found.
 ESP_USB_HINTS = ("cp210", "silicon labs", "ch340", "ch910", "usb-serial", "usb serial", "esp32", "ftdi")
-# ------------------------------------------------------------------------------------------------
 
-# ---------------------------------------- Auto-link (priority list) ----------------------------------------
-# priority.txt: one app per line, most important first, without extension. '#' starts a comment.
-PRIORITY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "priority.txt")
-# exclude.txt: apps that are never sent to the ESP (names without extension, not case-sensitive)
-EXCLUDE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exclude.txt")
-EXE_EXTENSIONS = (".exe", ".com", ".bat", ".lnk")
-# Apps that take encoder 0 as soon as they are active (in a call / playing audio).
-# Matched on the displayed name, so a Chrome tab named "Discord" counts too.
-VOICE_APPS = ("discord", "teams")
+# ---------------- App names and volume ----------------
+EXE_EXTENSIONS = (".exe", ".com", ".bat", ".lnk")   # file endings removed from app names
+# Apps that take encoder 0 while they are active. Matched on the displayed name, so a Chrome tab named "Discord" counts too.
+VOICE_APPS = ("discord", "teams")                   # names without extension, lowercase
+DEFAULT_LEVEL = 0.5                                 # volume (0.0-1.0) for an app or website that was never set before; 0.5 = 50%
+WEB_KEY_PREFIX = "web:"                             # prefix for website keys in volume_memory.json, e.g. "web:youtube.com"
 
-# ---------------------------------------- Chrome tab sessions ----------------------------------------
-# Every audible Chrome tab becomes its own app on the ESP, named "tab-<id>" with a display label.
-# The chrome-audio-bridge extension talks to this server.
-CHROME_BRIDGE_PORT = 8765
-# A tab stays on the ESP until the extension stops reporting it, i.e. until the tab is closed
+# ---------------- Chrome bridge ----------------
+CHROME_BRIDGE_PORT = 8765             # must match WS_URL in chrome-audio-bridge/background.js (1024-65535)
+
+
+def clamp_level(level):
+    return max(0.0, min(1.0, level))
+
+
+def web_key(site):
+    return WEB_KEY_PREFIX + site
+
+
+class VolumeMemory:
+    # Last volume set per app or website. Saved to VOLUME_MEMORY_FILE so it survives restarts.
+    def __init__(self, path):
+        self._path = path
+        self._lock = threading.Lock()
+        self._levels = self._load()
+
+    def _load(self):
+        try:
+            with open(self._path, encoding="utf-8") as f:
+                data = json.load(f)
+            return {str(key): clamp_level(float(value)) for key, value in data.items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+
+    def level(self, key):
+        with self._lock:
+            return self._levels.get(key, DEFAULT_LEVEL)
+
+    def set_level(self, key, level):
+        with self._lock:
+            self._levels[key] = clamp_level(level)
+            try:
+                with open(self._path, "w", encoding="utf-8") as f:
+                    json.dump(self._levels, f, indent=2)
+            except OSError as e:
+                print(f"Could not save volume memory: {e}")
 
 
 class ChromeBridge:
+    # Websocket server for the chrome-audio-bridge extension. Every audible tab becomes its own
+    # app on the ESP ("tab-<id>"). The tab's website decides which remembered volume it uses.
     def __init__(self):
         self._lock = threading.Lock()
-        self._tabs = {}        # tab id (str) -> {"name", "audible"}
+        self._tabs = {}        # tab id (str) -> {"name", "audible", "site"}
+        self._audible = set()  # tab ids (str) that were audible at the last update
         self._clients = set()
         self._loop = None
+        self.on_tab_started = None   # called with the tab id (int) when a tab starts playing sound
 
     def start(self):
         threading.Thread(target=self._thread_main, daemon=True).start()
@@ -87,28 +124,47 @@ class ChromeBridge:
             self._clients.discard(ws)
 
     def _update(self, data):
+        # The extension reports every tab until it is closed, so this list is the full set
         with self._lock:
-            # The extension reports every tab until it is closed, so this list is the full set
             self._tabs = {
                 str(tab.get("id")): {
                     "name": tab.get("name") or "Chrome Tab",
                     "audible": bool(tab.get("audible")),
+                    "site": tab.get("site") or "",
                 }
                 for tab in data
             }
+            audible = {key for key, info in self._tabs.items() if info["audible"]}
+            started = audible - self._audible
+            self._audible = audible
+
+        # Called outside the lock, so the callback may read the tabs
+        if self.on_tab_started:
+            for key in started:
+                self.on_tab_started(int(key))
 
     def live_tabs(self):
-        # {tab id (int): {"name", "audible"}} for every open tab that has played sound
+        # {tab id (int): {"name", "audible", "site"}} for every open tab that has played sound
         with self._lock:
             return {int(key): dict(v) for key, v in self._tabs.items()}
 
-    def change_volume(self, tab_id, delta):
-        payload = json.dumps({"action": "change_volume", "tabId": int(tab_id), "delta": float(delta)})
+    def site_of(self, tab_id):
+        info = self.live_tabs().get(tab_id)
+        return info["site"] if info and info["site"] else None
+
+    def tab_ids_for_site(self, site):
+        return [tab_id for tab_id, info in self.live_tabs().items() if info["site"] == site]
+
+    def set_tab_level(self, tab_id, level):
+        # Sets the tab to an absolute level (0.0-1.0); the extension applies it to the page
+        self._send({"action": "set_volume", "tabId": int(tab_id), "level": float(level)})
+
+    def _send(self, message):
         if self._loop is None:
             return
+        payload = json.dumps(message)
         for ws in list(self._clients):
             asyncio.run_coroutine_threadsafe(ws.send(payload), self._loop)
-# ------------------------------------------------------------------------------------------------------
 
 
 def app_stem(name):
@@ -127,9 +183,9 @@ def load_name_list(path):
     return {name for name in names if name and not name.startswith("#")}
 
 
+# An app that plays on several devices is kept only on the default output device.
+# If it isn't on the default device, it is kept on the first device (alphabetically).
 def limit_to_one_device(payload, default_name):
-    # An app that plays on several devices is kept only on the default output device.
-    # If it isn't on the default device, it is kept on the first device (alphabetically).
     seen = {}  # app key -> device names it is on
     for entry in payload:
         for app in entry["apps"]:
@@ -147,68 +203,18 @@ def limit_to_one_device(payload, default_name):
     for entry in payload:
         entry["apps"] = [app for app in entry["apps"] if keep[app["name"]] == entry["device"]]
     return payload
-# ------------------------------------------------------------------------------------------------------
 
-# ---------------------------------------- Chrome tab support ----------------------------------------
-# chrome_tabs = []  # List of {"id": int, "name": str}
-# chrome_tabs_lock = threading.Lock()
-# _ws_loop = None
-# _ws_clients = set()
-
-# async def _handler(websocket):
-#     _ws_clients.add(websocket)
-#     try:
-#         async for message in websocket:
-#             msg = json.loads(message)
-#             if msg.get("type") == "tabs":
-#                 with chrome_tabs_lock:
-#                     chrome_tabs[:] = msg.get("data", [])
-#     except websockets.ConnectionClosed:
-#         pass
-#     finally:
-#         _ws_clients.discard(websocket)
-
-
-# async def _run_server(port):
-#     async with websockets.serve(_handler, "127.0.0.1", port):
-#         await asyncio.Future()  # Run forever
-
-
-# def start_chrome_bridge(port=8765):
-#     global _ws_loop
-#     _ws_loop = asyncio.new_event_loop()
-
-#     def _thread_target():
-#         asyncio.set_event_loop(_ws_loop)
-#         _ws_loop.run_until_complete(_run_server(port))
-
-#     threading.Thread(target=_thread_target, daemon=True).start()
-
-
-# def change_tab_volume(tab_id, delta):
-#     if not _ws_loop or not _ws_clients:
-#         return
-
-#     payload = json.dumps({
-#         "action": "change_volume",
-#         "tabId": tab_id,
-#         "delta": float(delta),
-#     })
-
-#     for client in list(_ws_clients):
-#         asyncio.run_coroutine_threadsafe(client.send(payload), _ws_loop)
-# ---------------------------------------- Chrome tab support ----------------------------------------
 
 class AudioHandler:
     paired = False
 
     def __init__(self):
-        self.SERIAL_PORT = "COM4"   # Last known ESP32 port; tried first on re-pairing, updated automatically
-        self.BAUD_RATE = 115200
+        self.SERIAL_PORT = "COM4"    # last known ESP32 port; tried first on re-pairing and updated automatically (set to your ESP's port)
+        self.BAUD_RATE = 115200      # must match Serial.begin() in the Arduino code
         self.trackedApps = {}
-        self.interval = 5
+        self.interval = 5           # seconds between audio scans; 1-10
 
-        self.ser = None              # serial.Serial while paired
+        self.ser = None
         self._ser_lock = threading.Lock()
         self._link_stop = None       # threading.Event shared by the reader and heartbeat threads
         self._reader = None
@@ -216,17 +222,20 @@ class AudioHandler:
         self._last_seen = 0.0        # time.monotonic() of the last line received from the ESP
 
         self.full_names = {}         # lowercase app stem -> process name with extension (for SetAppDefault)
-        self.active_stems = set()    # lowercase app stems that are playing audio right now
+        self.active_stems = set()    # lowercase names of apps playing audio right now (used for voice apps)
+        self.active_keys = set()     # lowercase stems of native apps playing audio right now
+        self._applied_keys = set()   # native apps that already got their remembered volume while playing
         self._priority_mtime = -1.0  # -1 forces the priority list to be sent after pairing
         self._last_voice = None      # None forces the voice list to be sent after pairing
+        self.memory = VolumeMemory(VOLUME_MEMORY_FILE)
         self.chrome_bridge = ChromeBridge()
+        self.chrome_bridge.on_tab_started = self._on_tab_started
 
     def get_device_id(self, device_name):
         for device in AudioUtilities.GetAllDevices():
             if device.id.startswith("{0.0.0.") and device.FriendlyName == device_name:
                 return device.id
         return None
-
 
     def set_app_output_device(self, app_name, device_name):
         device_id = self.get_device_id(device_name)
@@ -246,7 +255,6 @@ class AudioHandler:
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
 
-
     def set_default_output_device(self, device_name):
         device_id = self.get_device_id(device_name)
         if not device_id:
@@ -259,31 +267,8 @@ class AudioHandler:
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
 
-    def change_app_volume(self, app_name, delta, tab_id=None, device_name=None):
-        # device_name limits the change to that output device, so two sessions of the same app
-        # (e.g. chrome.exe on headphones and on speakers) can be adjusted separately
-        delta = float(delta)
-
-        # Chrome tab: the extension changes that tab's volume (kept per tab, see background.js)
-        if app_name.startswith("tab-"):
-            try:
-                self.chrome_bridge.change_volume(int(app_name[4:]), delta)
-            except ValueError:
-                pass
-            return
-
-        # A) Chrome tab
-        # if tab_id is not None:
-        #     change_tab_volume(tab_id, delta)
-        #     return
-
-        # with chrome_tabs_lock:
-        #     for tab in chrome_tabs:
-        #         if tab["name"] == app_name or f"Chrome: {tab['name']}" == app_name:
-        #             change_tab_volume(tab["id"], delta)
-        #             return
-
-        # B) Native Windows app
+    def set_native_level(self, key, level, device_name=None):
+        # Sets the absolute volume of every session of this app (optionally only on one device)
         for device in AudioUtilities.GetAllDevices():
             if not (device.id.startswith("{0.0.0.") and device.state.name == "Active"):
                 continue
@@ -299,13 +284,35 @@ class AudioHandler:
                     session = AudioSession(ctl2)
                     name = session.Process.name() if session.Process else "System Sounds"
 
-                    if app_stem(name).lower() == app_stem(app_name).lower():
-                        vol_ctrl = session.SimpleAudioVolume
-                        current = vol_ctrl.GetMasterVolume()
-                        new_vol = max(0.0, min(1.0, current + delta))
-                        vol_ctrl.SetMasterVolume(new_vol, None)
+                    if app_stem(name).lower() == key:
+                        session.SimpleAudioVolume.SetMasterVolume(level, None)
             except Exception:
                 continue
+
+    # Moves the remembered level by delta, applies it and saves it. Chrome tabs use their website's level.
+    def change_app_volume(self, app_name, delta, device_name=None):
+        delta = float(delta)
+
+        if app_name.startswith("tab-"):
+            try:
+                tab_id = int(app_name[4:])
+            except ValueError:
+                return
+            site = self.chrome_bridge.site_of(tab_id)
+            if site is None:
+                return
+            key = web_key(site)
+            new_level = clamp_level(self.memory.level(key) + delta)
+            self.memory.set_level(key, new_level)
+            # Every open tab of this website follows the same level
+            for other_id in self.chrome_bridge.tab_ids_for_site(site):
+                self.chrome_bridge.set_tab_level(other_id, new_level)
+            return
+
+        key = app_stem(app_name).lower()
+        new_level = clamp_level(self.memory.level(key) + delta)
+        self.memory.set_level(key, new_level)
+        self.set_native_level(key, new_level, device_name)
 
     def change_device_master_volume(self, device_name, delta):
         delta = float(delta)
@@ -319,6 +326,20 @@ class AudioHandler:
                 endpoint_vol.SetMasterVolumeLevelScalar(new_vol, None)
                 return
 
+    # A Chrome tab started playing: it gets its website's remembered level (DEFAULT_LEVEL if never set)
+    def _on_tab_started(self, tab_id):
+        site = self.chrome_bridge.site_of(tab_id)
+        if site is not None:
+            self.chrome_bridge.set_tab_level(tab_id, self.memory.level(web_key(site)))
+
+    # Native apps that just started playing get their remembered level, so the knob starts from it.
+    # Runs inside get_audio_data, where COM is initialized.
+    def _apply_to_starting_apps(self):
+        starting = self.active_keys - self._applied_keys
+        self._applied_keys = set(self.active_keys)
+        for key in starting:
+            self.set_native_level(key, self.memory.level(key))
+
     # --- Command Dispatcher & Serial Listener Thread ---
     def handle_esp32_command(self, msg):
         cmd = msg.get("cmd")
@@ -326,10 +347,7 @@ class AudioHandler:
         if cmd == "set_app_device":
             self.set_app_output_device(msg["app"], msg["device"])
         elif cmd == "set_app_volume":
-            self.change_app_volume(
-                msg.get("app", ""), msg["delta"],
-                tab_id=msg.get("tab_id"), device_name=msg.get("device"),
-            )
+            self.change_app_volume(msg.get("app", ""), msg["delta"], device_name=msg.get("device"))
         elif cmd == "batch":
             # The ESP sends several commands at once to save serial traffic
             for item in msg.get("items", []):
@@ -340,7 +358,6 @@ class AudioHandler:
             self.set_default_output_device(msg["device"])
         else:
             print(f"Unknown command: {cmd}")
-
 
     def _esp32_listener_loop(self, ser, stop_event):
         # COM must be initialized separately on every thread that uses pycaw
@@ -380,8 +397,8 @@ class AudioHandler:
         finally:
             comtypes.CoUninitialize()
 
+    # Keeps the ESP's watchdog fed; silence from the ESP is what marks the link as lost
     def _heartbeat_loop(self, stop_event):
-        # Keeps the ESP's watchdog fed; silence from the ESP is what marks the link as lost
         while not stop_event.wait(HEARTBEAT_S):
             if not self._write_raw(PING_CMD):
                 break
@@ -425,8 +442,8 @@ class AudioHandler:
             return False
         return isinstance(msg, dict) and msg.get("type") == "hello" and msg.get("token") == PAIR_TOKEN
 
+    # Returns an open serial.Serial if an ESP32 with the right token answers on this port, else None
     def _handshake(self, port_name):
-        # Returns an open serial.Serial if an ESP32 with the right token answers on this port, else None
         try:
             ser = serial.Serial(port_name, self.BAUD_RATE, timeout=0.2)
         except (serial.SerialException, OSError):
@@ -449,8 +466,8 @@ class AudioHandler:
         ser.close()
         return None
 
+    # Returns (port_name, serial.Serial) for the first port that answers the handshake, or (None, None)
     def find_esp_port(self):
-        # Returns (port_name, serial.Serial) for the first port that answers the handshake, or (None, None)
         ports = list(list_ports.comports())
 
         def likely_esp(p):
@@ -466,8 +483,8 @@ class AudioHandler:
                 return p.device, ser
         return None, None
 
+    # Blocks until an ESP32 is found and answers the handshake. Retries forever.
     def pair_to_esp(self):
-        # Blocks until an ESP32 is found and answers the handshake. Retries forever.
         while True:
             port, ser = self.find_esp_port()
             if ser:
@@ -518,10 +535,12 @@ class AudioHandler:
         thread.start()
         return thread
 
+    # Lists the active devices and their apps. Also applies the remembered level to apps that just started playing.
     def get_audio_data(self):
         comtypes.CoInitialize()
         payload = []
         self.active_stems = set()
+        self.active_keys = set()
         excluded = load_name_list(EXCLUDE_FILE)
         default_id = self.default_output_id()
         default_name = None
@@ -554,9 +573,6 @@ class AudioHandler:
                         ctl2 = ctl.QueryInterface(IAudioSessionControl2)
                         session = AudioSession(ctl2)
 
-                        if False and session.State != 1:
-                            continue
-
                         app_name = session.Process.name() if session.Process else "System Sounds"
                         stem = app_stem(app_name)
                         key = stem.lower()
@@ -567,6 +583,7 @@ class AudioHandler:
                         try:
                             if ctl2.GetState() == 1:  # AudioSessionStateActive: audio is playing
                                 self.active_stems.add(key)
+                                self.active_keys.add(key)
                         except Exception:
                             pass
                         apps.append({"name": stem})
@@ -585,20 +602,23 @@ class AudioHandler:
                     "apps": apps
                 })
 
+            # Chrome's own session is controlled per tab once tabs are reported, so it is not set here
+            if tabs:
+                self.active_keys.discard("chrome")
+            self._apply_to_starting_apps()
+
         finally:
             comtypes.CoUninitialize()
-        
+
         # An app on several devices is only sent once, from the default output device
         payload = limit_to_one_device(payload, default_name)
 
-        # Sort devices for consistent comparison
         payload.sort(key=lambda d: d["device"].lower())
 
         return payload
 
-
+    # Writes one line to the ESP. Returns False if the link is down (the reader/heartbeat will notice).
     def _write_raw(self, line):
-        # Writes one line to the ESP. Returns False if the link is down (the reader/heartbeat will notice).
         ser = self.ser
         if not self.paired or ser is None:
             return False
@@ -618,15 +638,15 @@ class AudioHandler:
         print(f"ESP not connected, update dropped ({len(json_str)} bytes): {json_str}")
         return False
 
+    # ID of the default playback device, or None if it can't be read
     def default_output_id(self):
-        # ID of the default playback device, or None if it can't be read
         try:
             return AudioUtilities.GetSpeakers().id
         except Exception:
             return None
 
+    # One app name per line; '#' starts a comment; blank lines are ignored
     def load_priority(self):
-        # One app name per line; '#' starts a comment; blank lines are ignored
         try:
             with open(PRIORITY_FILE, encoding="utf-8") as f:
                 lines = [line.strip() for line in f]
@@ -634,8 +654,8 @@ class AudioHandler:
             return []
         return [line for line in lines if line and not line.startswith("#")]
 
+    # Sends the priority list when priority.txt changes, and the voice apps when they change
     def sync_esp_lists(self):
-        # Sends the priority list when priority.txt changes, and the voice apps when they change
         mtime = os.path.getmtime(PRIORITY_FILE) if os.path.exists(PRIORITY_FILE) else 0.0
         if mtime != self._priority_mtime:
             self._priority_mtime = mtime
@@ -646,8 +666,9 @@ class AudioHandler:
             self._last_voice = voice
             self.send_to_esp32({"cmd": "voice", "apps": voice})
 
+    # Compares the current apps with the last sync and sends the differences to the ESP.
+    # Returns when the ESP32 link is lost, so run() can re-pair.
     def update_audio_list(self):
-        # Returns when the ESP32 link is lost, so run() can re-pair
         while not self.esp_disconnected():
             currentApps = self.get_audio_data()
             self.sync_esp_lists()   # after get_audio_data, so the voice list is current before the new apps arrive
@@ -669,7 +690,6 @@ class AudioHandler:
                         orders.append({"type": "remove", "device": device, "apps": app})
                     orders.append({"type": "remove", "device": device, "apps": None})
                 else:
-                    # Existing device: removed apps, added apps, and apps whose title changed
                     for app in prev_map[device].keys() - curr_map[device].keys():
                         orders.append({"type": "remove", "device": device, "apps": app})
                     for app, label in curr_map[device].items():
@@ -683,7 +703,7 @@ class AudioHandler:
                 for order in orders:
                     self.send_to_esp32(order)
             self.trackedApps = currentApps
-            
+
             time.sleep(self.interval)
 
     def run(self):
@@ -705,7 +725,6 @@ class AudioHandler:
             # 4. Link lost: stop the listener and go back to pairing mode
             print("ESP32 connection lost, re-entering pairing mode...")
             self.stop_esp32_listener()
-
 
 
 if __name__ == "__main__":
