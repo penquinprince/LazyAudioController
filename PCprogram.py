@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import ctypes
 import subprocess
 import threading
 import comtypes
@@ -56,11 +57,15 @@ def web_key(site):
 
 
 class VolumeMemory:
-    # Last volume set per app or website. Saved to VOLUME_MEMORY_FILE so it survives restarts.
+    # Last volume set per app or website. Changes stay in memory while the program runs and are
+    # written to VOLUME_MEMORY_FILE only by commit(): when the last instance of that app/site closes,
+    # or on a graceful close.
     def __init__(self, path):
         self._path = path
         self._lock = threading.Lock()
-        self._levels = self._load()
+        self._saved = self._load()           # what is on disk
+        self._levels = dict(self._saved)     # what is used right now
+        self._pending = set()                # keys changed since their last commit
 
     def _load(self):
         try:
@@ -77,11 +82,31 @@ class VolumeMemory:
     def set_level(self, key, level):
         with self._lock:
             self._levels[key] = clamp_level(level)
-            try:
-                with open(self._path, "w", encoding="utf-8") as f:
-                    json.dump(self._levels, f, indent=2)
-            except OSError as e:
-                print(f"Could not save volume memory: {e}")
+            self._pending.add(key)
+
+    def commit(self, key):
+        with self._lock:
+            if key in self._pending:
+                self._write_keys({key})
+
+    def commit_all(self):
+        with self._lock:
+            if self._pending:
+                self._write_keys(set(self._pending))
+
+    # Copies the given keys into the saved state and writes the file. Pending is cleared only if the write works.
+    def _write_keys(self, keys):
+        saved = dict(self._saved)
+        for key in keys:
+            saved[key] = self._levels[key]
+        try:
+            with open(self._path, "w", encoding="utf-8") as f:
+                json.dump(saved, f, indent=2)
+        except OSError as e:
+            print(f"Could not save volume memory: {e}")
+            return
+        self._saved = saved
+        self._pending -= keys
 
 
 class ChromeBridge:
@@ -91,9 +116,11 @@ class ChromeBridge:
         self._lock = threading.Lock()
         self._tabs = {}        # tab id (str) -> {"name", "audible", "site"}
         self._audible = set()  # tab ids (str) that were audible at the last update
+        self._sites = set()    # websites with at least one open tab at the last update
         self._clients = set()
         self._loop = None
         self.on_tab_started = None   # called with the tab id (int) when a tab starts playing sound
+        self.on_site_closed = None   # called with the website name when its last tab closes
 
     def start(self):
         threading.Thread(target=self._thread_main, daemon=True).start()
@@ -137,11 +164,17 @@ class ChromeBridge:
             audible = {key for key, info in self._tabs.items() if info["audible"]}
             started = audible - self._audible
             self._audible = audible
+            sites = {info["site"] for info in self._tabs.values() if info["site"]}
+            closed_sites = self._sites - sites
+            self._sites = sites
 
-        # Called outside the lock, so the callback may read the tabs
+        # Called outside the lock, so the callbacks may read the tabs
         if self.on_tab_started:
             for key in started:
                 self.on_tab_started(int(key))
+        if self.on_site_closed:
+            for site in closed_sites:
+                self.on_site_closed(site)
 
     def live_tabs(self):
         # {tab id (int): {"name", "audible", "site"}} for every open tab that has played sound
@@ -227,9 +260,15 @@ class AudioHandler:
         self._applied_keys = set()   # native apps that already got their remembered volume while playing
         self._priority_mtime = -1.0  # -1 forces the priority list to be sent after pairing
         self._last_voice = None      # None forces the voice list to be sent after pairing
+        self._native_seen = set()    # native app keys that had at least one session at the last scan
+        self._stop = threading.Event()   # set to end run() and start the graceful close
+        self._close_lock = threading.Lock()
+        self._closed = False
+        self._ctrl_handler = None    # keeps the Windows console handler from being garbage collected
         self.memory = VolumeMemory(VOLUME_MEMORY_FILE)
         self.chrome_bridge = ChromeBridge()
         self.chrome_bridge.on_tab_started = self._on_tab_started
+        self.chrome_bridge.on_site_closed = lambda site: self.memory.commit(web_key(site))
 
     def get_device_id(self, device_name):
         for device in AudioUtilities.GetAllDevices():
@@ -484,8 +523,9 @@ class AudioHandler:
         return None, None
 
     # Blocks until an ESP32 is found and answers the handshake. Retries forever.
+    # Returns False if the program is asked to quit while searching
     def pair_to_esp(self):
-        while True:
+        while not self._stop.is_set():
             port, ser = self.find_esp_port()
             if ser:
                 self.SERIAL_PORT = port
@@ -495,7 +535,9 @@ class AudioHandler:
                 print(f"ESP32 paired on {port}")
                 return True
             print("ESP32 not found, retrying...")
-            time.sleep(PAIR_RETRY_S)
+            if self._stop.wait(PAIR_RETRY_S):
+                break
+        return False
 
     def esp_disconnected(self):
         if not self.paired or self.ser is None or not self.ser.is_open:
@@ -508,7 +550,7 @@ class AudioHandler:
 
     def _cli_listener_loop(self):
         comtypes.CoInitialize()
-        print("CLI test mode active. Enter a JSON command (or 'quit' to stop):")
+        print("Console active. Type 'quit' to close (saves volume memory), or enter a JSON command.")
         try:
             while True:
                 try:
@@ -516,6 +558,8 @@ class AudioHandler:
                     if not raw:
                         continue
                     if raw.lower() in ("quit", "exit"):
+                        print("Closing...")
+                        self.request_quit()
                         break
 
                     msg = json.loads(raw)
@@ -549,6 +593,8 @@ class AudioHandler:
             if info["audible"]:
                 self.active_stems.add(info["name"].lower())
 
+        seen_native = set()
+
         try:
             devices = AudioUtilities.GetAllDevices()
 
@@ -578,6 +624,7 @@ class AudioHandler:
                         key = stem.lower()
                         if key in excluded:
                             continue
+                        seen_native.add(key)
                         if session.Process:
                             self.full_names[key] = app_name
                         try:
@@ -606,6 +653,11 @@ class AudioHandler:
             if tabs:
                 self.active_keys.discard("chrome")
             self._apply_to_starting_apps()
+
+            # An app whose last session is gone has closed: its remembered volume is written now
+            for key in self._native_seen - seen_native:
+                self.memory.commit(key)
+            self._native_seen = seen_native
 
         finally:
             comtypes.CoUninitialize()
@@ -669,7 +721,7 @@ class AudioHandler:
     # Compares the current apps with the last sync and sends the differences to the ESP.
     # Returns when the ESP32 link is lost, so run() can re-pair.
     def update_audio_list(self):
-        while not self.esp_disconnected():
+        while not self._stop.is_set() and not self.esp_disconnected():
             currentApps = self.get_audio_data()
             self.sync_esp_lists()   # after get_audio_data, so the voice list is current before the new apps arrive
             # device -> {app name: display label}
@@ -704,13 +756,15 @@ class AudioHandler:
                     self.send_to_esp32(order)
             self.trackedApps = currentApps
 
-            time.sleep(self.interval)
+            self._stop.wait(self.interval)
 
+    # Pairs, syncs and re-pairs until quit is requested. Returns; graceful_close() does the cleanup.
     def run(self):
         self.chrome_bridge.start()
-        while True:
-            # 1. Find the ESP32 and pair (blocks, retrying until it answers)
-            self.pair_to_esp()
+        while not self._stop.is_set():
+            # 1. Find the ESP32 and pair (blocks, retrying until it answers or quit is requested)
+            if not self.pair_to_esp():
+                break
 
             # 2. Send the full current state so a freshly paired ESP is in sync
             self._priority_mtime = -1.0   # resend the priority list after every pairing
@@ -719,14 +773,61 @@ class AudioHandler:
             for device in self.trackedApps:
                 self.send_to_esp32({"type": "add", **device})
 
-            # 3. Sync until the link drops (listener/heartbeat run in their own threads)
+            # 3. Sync until the link drops or quit is requested (listener/heartbeat run in their own threads)
             self.update_audio_list()
 
+            if self._stop.is_set():
+                break
             # 4. Link lost: stop the listener and go back to pairing mode
             print("ESP32 connection lost, re-entering pairing mode...")
             self.stop_esp32_listener()
 
+    def request_quit(self):
+        self._stop.set()
+
+    # Saves every pending volume, then stops the serial link. Runs once, whether the program
+    # ends through 'quit', Ctrl+C, or Windows closing/shutting down.
+    def graceful_close(self):
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._stop.set()
+            self.memory.commit_all()
+            self.stop_esp32_listener()
+            print("Volume memory saved. Closed.")
+
+    # Windows sends a close/logoff/shutdown event to console programs. Run graceful_close() on it so the
+    # memory is saved before Windows ends the process (Windows allows a few seconds).
+    def install_close_handler(self):
+        if os.name != "nt":
+            return
+        CTRL_CLOSE_EVENT = 2
+        CTRL_LOGOFF_EVENT = 5
+        CTRL_SHUTDOWN_EVENT = 6
+        HANDLER = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint32)
+
+        def on_console_event(ctrl_type):
+            if ctrl_type in (CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT):
+                try:
+                    self.graceful_close()
+                except Exception as e:
+                    print(f"Graceful close failed: {e}")
+                return True
+            # Ctrl+C and other events are left to Python (Ctrl+C raises KeyboardInterrupt in the main thread)
+            return False
+
+        self._ctrl_handler = HANDLER(on_console_event)
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(self._ctrl_handler, True)
+
 
 if __name__ == "__main__":
     audioSession = AudioHandler()
-    audioSession.run()
+    audioSession.install_close_handler()
+    audioSession.start_cli_listener()
+    try:
+        audioSession.run()
+    except KeyboardInterrupt:
+        print("Ctrl+C received, closing...")
+    finally:
+        audioSession.graceful_close()
