@@ -2,6 +2,7 @@ const WS_URL = "ws://127.0.0.1:8765";
 const PLUGIN_NAME = "Audio Tab Bridge";   // must match EXTENSION_NAME in PCprogram.py
 const PLUGIN_VERSION = "2.1";
 const trackedTabs = new Map(); // tabId -> { id, name, site, audible }
+const tabLevels = new Map();   // tabId -> level (0..1) last set by the PC; re-applied when the page loads again
 let socket = null;
 let keepAliveInterval = null;
 
@@ -68,29 +69,38 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  tabLevels.delete(tabId);
   if (trackedTabs.delete(tabId)) sendTabs();
 });
 
-// Runs inside the page. Sets every audio/video element to the level the PC chose, and sets
-// elements that start later (the next playlist item) to the same level.
-// It does not react to volumechange, because that would fight the page's own volume changes.
+// A full page load (new video, reload, link) replaces the page's media elements and drops the level.
+// Re-apply the level the PC last set for this tab as soon as the new page has loaded.
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === "complete" && tabLevels.has(tabId)) {
+    setTabVolume(tabId, tabLevels.get(tabId));
+  }
+});
+
+// Runs inside the page. Sets every audio/video element to the level the PC chose, and keeps it there:
+// the page's player can set its own volume a few seconds after playback starts.
+// A short timer checks instead of listening to volumechange, because a listener that resets the
+// volume on every change makes the page and the plugin keep resetting each other.
 function applyLevel(level) {
   window.__audioBridgeLevel = level;
 
-  document.querySelectorAll("audio, video").forEach((el) => {
-    if (Math.abs(el.volume - level) > 0.001) el.volume = level;
-  });
+  const enforce = () => {
+    document.querySelectorAll("audio, video").forEach((el) => {
+      if (Math.abs(el.volume - window.__audioBridgeLevel) > 0.001) el.volume = window.__audioBridgeLevel;
+    });
+  };
+  enforce();
 
   if (!window.__audioBridgeHooked) {
     window.__audioBridgeHooked = true;
+    setInterval(enforce, 300);
     // Media events don't bubble, so listen in the capture phase on the document
     ["loadstart", "loadedmetadata", "play"].forEach((type) => {
-      document.addEventListener(type, (e) => {
-        const el = e.target;
-        if (el instanceof HTMLMediaElement && Math.abs(el.volume - window.__audioBridgeLevel) > 0.001) {
-          el.volume = window.__audioBridgeLevel;
-        }
-      }, true);
+      document.addEventListener(type, enforce, true);
     });
   }
 }
@@ -98,6 +108,7 @@ function applyLevel(level) {
 // Sets the tab to an absolute level (0..1) chosen by the PC
 function setTabVolume(tabId, level) {
   const gain = Math.max(0, Math.min(1, Number(level)));
+  tabLevels.set(tabId, gain);
   chrome.scripting
     .executeScript({
       target: { tabId, allFrames: true },

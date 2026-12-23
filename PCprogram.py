@@ -98,6 +98,10 @@ class VolumeMemory:
         with self._lock:
             return self._levels.get(key, DEFAULT_LEVEL)
 
+    def has(self, key):
+        with self._lock:
+            return key in self._levels
+
     def set_level(self, key, level):
         with self._lock:
             self._levels[key] = clamp_level(level)
@@ -127,7 +131,7 @@ class VolumeMemory:
         self._saved = saved
         self._pending -= keys
 
-
+ 
 class ChromeBridge:
     # Websocket server for the chrome-audio-bridge extension. Every audible tab becomes its own
     # app on the ESP ("tab-<id>"). The tab's website decides which remembered volume it uses.
@@ -138,8 +142,10 @@ class ChromeBridge:
         self._sites = set()    # websites with at least one open tab at the last update
         self._clients = set()
         self._registered = set()     # connections that sent a "hello" (a plugin that registered properly)
+        self._resync = False         # set on hello; the next tab report re-sends every audible tab's level
         self._loop = None
         self.on_tab_started = None   # called with the tab id (int) when a tab starts playing sound
+        self.on_tab_closed = None    # called with (tab id, info) when a tab is closed
         self.on_site_closed = None   # called with the website name when its last tab closes
 
     def start(self):
@@ -167,6 +173,7 @@ class ChromeBridge:
                     continue
                 if msg.get("type") == "hello":
                     self._registered.add(ws)
+                    self._resync = True   # the plugin may have lost its tab levels: send them again
                 elif msg.get("type") == "tabs" and ws in self._registered:
                     self._update(msg.get("data", []))
         except Exception:
@@ -178,6 +185,7 @@ class ChromeBridge:
     def _update(self, data):
         # The extension reports every tab until it is closed, so this list is the full set
         with self._lock:
+            old_tabs = self._tabs
             self._tabs = {
                 str(tab.get("id")): {
                     "name": tab.get("name") or "Chrome Tab",
@@ -187,16 +195,24 @@ class ChromeBridge:
                 for tab in data
             }
             audible = {key for key, info in self._tabs.items() if info["audible"]}
-            started = audible - self._audible
+            if self._resync:
+                started = set(audible)
+                self._resync = False
+            else:
+                started = audible - self._audible
             self._audible = audible
             sites = {info["site"] for info in self._tabs.values() if info["site"]}
             closed_sites = self._sites - sites
             self._sites = sites
+            closed_tabs = [(int(key), dict(old_tabs[key])) for key in set(old_tabs) - set(self._tabs)]
 
         # Called outside the lock, so the callbacks may read the tabs
         if self.on_tab_started:
             for key in started:
                 self.on_tab_started(int(key))
+        if self.on_tab_closed:
+            for tab_id, info in closed_tabs:
+                self.on_tab_closed(tab_id, info)
         if self.on_site_closed:
             for site in closed_sites:
                 self.on_site_closed(site)
@@ -291,6 +307,8 @@ class AudioHandler:
         self._last_voice = None      # None forces the voice list to be sent after pairing
         self._native_seen = set()    # native app keys that had at least one session at the last scan
         self._plugin_installed = False   # last known answer from chrome_plugin_installed()
+        self.chrome_standard = None      # base level for tabs without their own remembered level (None until Chrome is seen)
+        self._chrome_last = None         # last volume read from Chrome's own session
         self._stop = threading.Event()   # set to end run() and start the graceful close
         self._close_lock = threading.Lock()
         self._closed = False
@@ -298,6 +316,7 @@ class AudioHandler:
         self.memory = VolumeMemory(VOLUME_MEMORY_FILE)
         self.chrome_bridge = ChromeBridge()
         self.chrome_bridge.on_tab_started = self._on_tab_started
+        self.chrome_bridge.on_tab_closed = self._on_tab_closed
         self.chrome_bridge.on_site_closed = lambda site: self.memory.commit(web_key(site))
 
     def get_device_id(self, device_name):
@@ -382,7 +401,7 @@ class AudioHandler:
             if site is None:
                 return
             key = web_key(site)
-            new_level = clamp_level(self.memory.level(key) + delta)
+            new_level = clamp_level(self.site_level(site) + delta)
             self.memory.set_level(key, new_level)
             # Every open tab of this website follows the same level
             for other_id in self.chrome_bridge.tab_ids_for_site(site):
@@ -410,7 +429,38 @@ class AudioHandler:
     def _on_tab_started(self, tab_id):
         site = self.chrome_bridge.site_of(tab_id)
         if site is not None:
-            self.chrome_bridge.set_tab_level(tab_id, self.memory.level(web_key(site)))
+            self.chrome_bridge.set_tab_level(tab_id, self.site_level(site))
+
+    # Level a website's tabs start at: its remembered level, or the standard level if it has none
+    def site_level(self, site):
+        key = web_key(site)
+        if self.memory.has(key):
+            return self.memory.level(key)
+        return self.chrome_standard if self.chrome_standard is not None else DEFAULT_LEVEL
+
+    # A tab closed: the standard level becomes the level of the website it was playing at
+    def _on_tab_closed(self, tab_id, info):
+        site = info.get("site")
+        if site and self.memory.has(web_key(site)):
+            self.chrome_standard = self.memory.level(web_key(site))
+            print(f"Standard level set to {round(self.chrome_standard * 100)}% (closed tab: {info.get('name')})")
+
+    # Chrome's own session volume. The first reading becomes the base (standard) level. While the plugin is
+    # in use the controller never sets it, so any later change is printed as coming from outside the controller.
+    def _observe_chrome_volume(self, session):
+        if not self.chrome_plugin_present():
+            return
+        try:
+            vol = session.SimpleAudioVolume.GetMasterVolume()
+        except Exception:
+            return
+        if self.chrome_standard is None:
+            self.chrome_standard = vol
+            print(f"Chrome base level: {round(vol * 100)}%")
+        elif self._chrome_last is not None and abs(vol - self._chrome_last) > 0.01:
+            print(f"Chrome's own volume changed outside the controller: "
+                  f"{round(self._chrome_last * 100)}% -> {round(vol * 100)}%")
+        self._chrome_last = vol
 
     # Native apps that just started playing get their remembered level, so the knob starts from it.
     # Runs inside get_audio_data, where COM is initialized.
@@ -671,6 +721,8 @@ class AudioHandler:
                         if key in excluded:
                             continue
                         seen_native.add(key)
+                        if key == "chrome":
+                            self._observe_chrome_volume(session)
                         if session.Process:
                             self.full_names[key] = app_name
                         try:
