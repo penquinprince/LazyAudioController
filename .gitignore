@@ -39,3 +39,4 @@ $RECYCLE.BIN/
 volume_memory.json
 exclude.txt
 priority.txt
+bluetooth_speaker.py
